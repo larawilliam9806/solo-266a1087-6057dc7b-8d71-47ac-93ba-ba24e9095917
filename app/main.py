@@ -10,6 +10,7 @@ from . import __version__
 from .errors import (
     BatchNotFoundError,
     InvalidReportStateError,
+    OperationNotFoundError,
     PlanNotFoundError,
     ScheduleValidationError,
 )
@@ -64,6 +65,20 @@ async def batch_not_found_handler(_: Request, exc: BatchNotFoundError) -> JSONRe
     )
 
 
+@app.exception_handler(OperationNotFoundError)
+async def operation_not_found_handler(_: Request, exc: OperationNotFoundError) -> JSONResponse:
+    return JSONResponse(
+        status_code=404,
+        content={
+            "error": "OPERATION_NOT_FOUND",
+            "message": (
+                f"operation {exc} has no committed write in this plan; "
+                "only successfully reported writes can be registered as lost"
+            ),
+        },
+    )
+
+
 @app.exception_handler(InvalidReportStateError)
 async def invalid_state_handler(_: Request, exc: InvalidReportStateError) -> JSONResponse:
     return JSONResponse(
@@ -89,6 +104,8 @@ async def root() -> dict[str, Any]:
             "get_plan": "GET /api/v1/plans/{plan_id}",
             "report_batch": "POST /api/v1/plans/{plan_id}/batches/{batch_id}/report",
             "retry_batch": "POST /api/v1/plans/{plan_id}/batches/{batch_id}/retry",
+            "register_lost_shard": "POST /api/v1/plans/{plan_id}/lost-shards",
+            "list_lost_shards": "GET /api/v1/plans/{plan_id}/lost-shards",
         },
     }
 
@@ -295,3 +312,55 @@ async def retry_flat(
         body,
         idempotency_key or x_idempotency_key,
     )
+
+
+@app.post("/api/v1/plans/{plan_id}/lost-shards")
+@app.post("/api/v1/repair-plans/{plan_id}/lost-shards")
+@app.post("/api/plans/{plan_id}/lost-shards")
+@app.post("/plans/{plan_id}/lost-shards")
+@app.post("/api/v1/plans/{plan_id}/losses")
+@app.post("/api/v1/plans/{plan_id}/shard-losses")
+async def register_lost_shard(
+    plan_id: str,
+    payload: dict[str, Any] | None = None,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    x_idempotency_key: str | None = Header(default=None, alias="X-Idempotency-Key"),
+) -> dict[str, Any]:
+    body = payload or {}
+    return await service.register_lost_shard(
+        plan_id,
+        body.get("operation_id") or body.get("operation"),
+        body,
+        idempotency_key or x_idempotency_key,
+    )
+
+
+# Flat form: plan_id and operation_id both travel in the body.
+@app.post("/api/lost-shards")
+@app.post("/api/losses")
+@app.post("/lost-shards")
+@app.post("/api/repair/lost-shards")
+async def register_lost_shard_flat(
+    payload: dict[str, Any] | None = None,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    x_idempotency_key: str | None = Header(default=None, alias="X-Idempotency-Key"),
+) -> dict[str, Any]:
+    body = payload or {}
+    plan_id = body.get("plan_id")
+    if not plan_id:
+        raise ScheduleValidationError("plan_id is required")
+    return await service.register_lost_shard(
+        str(plan_id),
+        body.get("operation_id") or body.get("operation"),
+        body,
+        idempotency_key or x_idempotency_key,
+    )
+
+
+@app.get("/api/v1/plans/{plan_id}/lost-shards")
+@app.get("/api/v1/repair-plans/{plan_id}/lost-shards")
+@app.get("/api/plans/{plan_id}/lost-shards")
+@app.get("/plans/{plan_id}/lost-shards")
+@app.get("/api/v1/plans/{plan_id}/losses")
+async def list_lost_shards(plan_id: str) -> dict[str, Any]:
+    return await service.list_lost_shards(plan_id)

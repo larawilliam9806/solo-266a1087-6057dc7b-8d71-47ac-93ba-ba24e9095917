@@ -7,7 +7,12 @@ import uuid
 from collections import defaultdict
 from typing import Any
 
-from .errors import BatchNotFoundError, InvalidReportStateError, PlanNotFoundError
+from .errors import (
+    BatchNotFoundError,
+    InvalidReportStateError,
+    OperationNotFoundError,
+    PlanNotFoundError,
+)
 from .normalization import normalize_schedule_request
 from .scheduler import build_plan
 
@@ -79,6 +84,8 @@ class PlanService:
         plan["active_leases"] = {}
         plan["reports"] = []
         plan["idempotency_records"] = {}
+        plan["lost_shards"] = {}
+        plan["lost_shard_list"] = []
         plan["resource_ledger"] = {
             "capacity_charges": {},
             "shard_writes": {},
@@ -86,6 +93,7 @@ class PlanService:
         }
         plan["status"] = "ready"
         self._refresh_node_active_usage(plan)
+        self._recompute_blocking(plan)
 
     async def get_plan(self, plan_id: str) -> dict[str, Any]:
         async with self._lock:
@@ -94,21 +102,31 @@ class PlanService:
     def snapshot(self, plan_id: str) -> dict[str, Any]:
         if plan_id not in self._plans:
             raise PlanNotFoundError(plan_id)
+        self._recompute_blocking(self._plans[plan_id])
         return copy.deepcopy(self._plans[plan_id])
 
     async def list_plans(self) -> list[dict[str, Any]]:
         async with self._lock:
-            return [
-                {
-                    "plan_id": plan["plan_id"],
-                    "feasible": plan["feasible"],
-                    "status": plan.get("status"),
-                    "batch_count": plan.get("batch_count", 0),
-                    "operation_count": plan.get("operation_count", 0),
-                    "blocking_stripe": plan.get("blocking_stripe"),
-                }
-                for plan in self._plans.values()
-            ]
+            summaries: list[dict[str, Any]] = []
+            for plan in self._plans.values():
+                self._recompute_blocking(plan)
+                summaries.append(
+                    {
+                        "plan_id": plan["plan_id"],
+                        "feasible": plan["feasible"],
+                        "status": plan.get("status"),
+                        "batch_count": plan.get("batch_count", 0),
+                        "operation_count": plan.get("operation_count", 0),
+                        "blocking_stripe": plan.get("blocking_stripe"),
+                        "lost_shard_count": len(plan.get("lost_shards", [])),
+                        "blocked_batch_count": sum(
+                            1
+                            for batch in plan.get("batches", [])
+                            if batch.get("blocked")
+                        ),
+                    }
+                )
+            return summaries
 
     async def report_batch(
         self,
@@ -138,10 +156,26 @@ class PlanService:
                     code="INVALID_REPORT",
                 )
 
-            self._check_report_order(plan, batch)
+            self._check_batch_order(plan, batch)
+            self._recompute_blocking(plan)
             previous_status = batch.get("status", "pending")
 
             if outcome == "success":
+                # A blocked batch must hold a lease acquired before the loss was
+                # registered; it cannot be reported successful without ever starting.
+                if (
+                    batch.get("blocked")
+                    and batch["batch_id"] not in plan.get("active_leases", {})
+                ):
+                    raise InvalidReportStateError(
+                        f"batch {batch['batch_id']} is blocked by lost source shard(s); "
+                        "it cannot report success without an active lease",
+                        code="BATCH_BLOCKED_BY_LOST_SHARD",
+                        details={
+                            "batch_id": batch["batch_id"],
+                            "missing_shards": batch.get("missing_shards", []),
+                        },
+                    )
                 if previous_status == "succeeded":
                     result = self._base_report_result(plan, batch, accepted=True, duplicate=True)
                     result["message"] = "batch was already successful; report applied idempotently"
@@ -157,6 +191,9 @@ class PlanService:
                     batch["last_error"] = None
                     lease = plan["active_leases"].pop(batch["batch_id"], None)
                     self._mark_attempt(plan, batch, "succeeded", lease=lease)
+                    # Re-judge downstream batches against the latest confirmed
+                    # writes and the (immutable) lost-shard registry.
+                    self._recompute_blocking(plan)
                     self._update_plan_status(plan)
                     result = self._base_report_result(plan, batch, accepted=True, duplicate=False)
                     result["resource_effects"] = effects
@@ -175,6 +212,8 @@ class PlanService:
                 released = lease is not None
                 if not duplicate:
                     self._mark_attempt(plan, batch, "failed", lease=lease)
+                # Retry eligibility is judged against the current blocking state.
+                self._recompute_blocking(plan)
                 self._update_plan_status(plan)
                 result = self._base_report_result(plan, batch, accepted=True, duplicate=duplicate)
                 result["resource_effects"] = {
@@ -254,7 +293,19 @@ class PlanService:
                 result["plan"] = self.snapshot(plan_id)
                 return result
 
-            self._check_retry_order(plan, batch)
+            self._check_batch_order(plan, batch)
+            self._recompute_blocking(plan)
+            if batch.get("blocked"):
+                raise InvalidReportStateError(
+                    f"batch {batch['batch_id']} is blocked by lost source shard(s); "
+                    "a new execution lease cannot be granted",
+                    code="BATCH_BLOCKED_BY_LOST_SHARD",
+                    details={
+                        "batch_id": batch["batch_id"],
+                        "missing_shards": batch.get("missing_shards", []),
+                    },
+                )
+
             attempt = int(batch.get("attempt", 0)) + 1
             batch["attempt"] = attempt
             batch["status"] = "running"
@@ -288,6 +339,305 @@ class PlanService:
             result["plan"] = self.snapshot(plan_id)
             return result
 
+    async def register_lost_shard(
+        self,
+        plan_id: str,
+        operation_id: str | None,
+        body: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Register a previously committed shard write as lost on disk.
+
+        The shard is removed from the usable source pool while the original
+        success report and capacity ledger entries are preserved. A later
+        (duplicate) success report can never put the shard back into the pool.
+        """
+        async with self._lock:
+            body = body or {}
+            plan = self._require_plan(plan_id)
+            operation_id = (
+                operation_id
+                or body.get("operation_id")
+                or body.get("operation")
+                or body.get("write_operation_id")
+            )
+            if not operation_id:
+                raise InvalidReportStateError(
+                    "operation_id is required to register a lost shard",
+                    code="OPERATION_ID_REQUIRED",
+                )
+            operation_id = str(operation_id)
+
+            key = idempotency_key or body.get("idempotency_key") or body.get("request_id")
+            if key and key in plan["idempotency_records"]:
+                stored = copy.deepcopy(plan["idempotency_records"][key])
+                stored["idempotent_replay"] = True
+                stored["plan"] = self.snapshot(plan_id)
+                return stored
+
+            write = plan["resource_ledger"]["shard_writes"]
+            record = next(
+                (entry for entry in write.values() if entry.get("operation_id") == operation_id),
+                None,
+            )
+            if record is None:
+                raise OperationNotFoundError(operation_id)
+
+            stripe_id = record["stripe_id"]
+            shard_id = record["shard_id"]
+            target_node = record["node_id"]
+            if body.get("stripe_id") and str(body["stripe_id"]) != stripe_id:
+                raise InvalidReportStateError(
+                    f"operation {operation_id} belongs to stripe {stripe_id}, "
+                    f"not {body['stripe_id']}",
+                    code="OPERATION_STRIPE_MISMATCH",
+                    details={"operation_id": operation_id, "stripe_id": stripe_id},
+                )
+            if body.get("shard_id") and str(body["shard_id"]) != shard_id:
+                raise InvalidReportStateError(
+                    f"operation {operation_id} wrote shard {shard_id}, not {body['shard_id']}",
+                    code="OPERATION_SHARD_MISMATCH",
+                    details={"operation_id": operation_id, "shard_id": shard_id},
+                )
+
+            loss_key = f"{stripe_id}:{shard_id}"
+            duplicate = loss_key in plan["lost_shards"]
+            if not duplicate:
+                loss_record = {
+                    "stripe_id": stripe_id,
+                    "shard_id": shard_id,
+                    "node_id": target_node,
+                    "operation_id": operation_id,
+                    "written_by_batch": record.get("written_by_batch"),
+                    "reason": body.get("reason") or body.get("error") or body.get("message"),
+                    "registered_at": _now(),
+                }
+                plan["lost_shards"][loss_key] = loss_record
+                plan["lost_shard_list"].append(loss_record)
+                plan["shard_pool"][stripe_id] = [
+                    ref
+                    for ref in plan["shard_pool"].get(stripe_id, [])
+                    if ref["shard_id"] != shard_id
+                ]
+                write[loss_key]["lost"] = True
+                write[loss_key]["lost_registered_at"] = loss_record["registered_at"]
+
+            # Re-derive which unfinished batches are blocked by this gap.
+            self._recompute_blocking(plan)
+            self._update_plan_status(plan)
+
+            result = {
+                "plan_id": plan_id,
+                "operation_id": operation_id,
+                "stripe_id": stripe_id,
+                "shard_id": shard_id,
+                "node_id": target_node,
+                "lost": True,
+                "duplicate": duplicate,
+                "idempotent_replay": False,
+                "removed_from_source_pool": not duplicate,
+                "capacity_ledger_preserved": True,
+                "blocked_batch_ids": [
+                    batch["batch_id"]
+                    for batch in plan.get("batches", [])
+                    if batch.get("blocked")
+                ],
+                "plan_status": plan.get("status"),
+                "message": (
+                    "lost shard registered; shard removed from usable source pool, "
+                    "success report and capacity ledger preserved"
+                    if not duplicate
+                    else "shard was already registered as lost; registration is idempotent"
+                ),
+            }
+            if key:
+                plan["idempotency_records"][key] = copy.deepcopy(result)
+            result["plan"] = self.snapshot(plan_id)
+            return result
+
+    async def list_lost_shards(self, plan_id: str) -> dict[str, Any]:
+        async with self._lock:
+            plan = self._require_plan(plan_id)
+            self._recompute_blocking(plan)
+            return {
+                "plan_id": plan_id,
+                "lost_shards": copy.deepcopy(plan.get("lost_shard_list", [])),
+                "lost_shard_count": len(plan.get("lost_shard_list", [])),
+                "blocked_batch_ids": [
+                    batch["batch_id"]
+                    for batch in plan.get("batches", [])
+                    if batch.get("blocked")
+                ],
+                "loss_dependency_chains": copy.deepcopy(plan.get("loss_dependency_chains", [])),
+            }
+
+    def _recompute_blocking(self, plan: dict[str, Any]) -> None:
+        """Re-derive blocked batches from the lost-shard registry.
+
+        Unavailable shards are the registered losses plus every shard that would
+        be written by a blocked batch. Starting from the lost shards, a
+        fixed-point pass marks every unfinished batch whose originally planned
+        sources contain an unavailable shard, then adds that batch's planned
+        writes to the unavailable set. This propagates the gap along the exact
+        source relationships chosen when the plan was built; shards confirmed
+        written by successful batches remain usable unless explicitly lost.
+        """
+        if not plan.get("feasible"):
+            return
+        lost_keys = {
+            tuple(loss_key.split(":", 1))
+            for loss_key in plan.get("lost_shards", {}).keys()
+        }
+        batches = plan.get("batches", [])
+
+        # Index where every planned (stripe, shard) write is produced.
+        produced_by: dict[tuple[str, str], str] = {}
+        planned_sources: dict[str, list[dict[str, Any]]] = {}
+        for batch in batches:
+            for op in batch.get("operations", []):
+                produced_by[(op["stripe_id"], op["shard_id"])] = batch["batch_id"]
+                for source in op.get("sources", []):
+                    planned_sources.setdefault(batch["batch_id"], []).append(
+                        {
+                            "stripe_id": op["stripe_id"],
+                            "shard_id": source["shard_id"],
+                            "node_id": source["node_id"],
+                            "written_by_batch": source.get("written_by_batch"),
+                        }
+                    )
+
+        unavailable = set(lost_keys)
+        blocked_ids: set[str] = set()
+        changed = True
+        while changed:
+            changed = False
+            for batch in batches:
+                batch_id = batch["batch_id"]
+                hits = [
+                    (source["stripe_id"], source["shard_id"])
+                    for source in planned_sources.get(batch_id, [])
+                    if (source["stripe_id"], source["shard_id"]) in unavailable
+                ]
+                if not hits:
+                    continue
+                # A succeeded batch keeps its success state, but its writes are
+                # still logically unavailable, so the gap reaches downstream.
+                for op in batch.get("operations", []):
+                    unavailable.add((op["stripe_id"], op["shard_id"]))
+                if batch_id in blocked_ids or batch.get("status") == "succeeded":
+                    continue
+                blocked_ids.add(batch_id)
+                changed = True
+
+        all_chains: list[dict[str, Any]] = []
+        for batch in batches:
+            batch_id = batch["batch_id"]
+            is_blocked = batch_id in blocked_ids and batch.get("status") != "succeeded"
+            batch["blocked"] = is_blocked
+            if not is_blocked:
+                batch["blocked_reason"] = None
+                batch["missing_shards"] = []
+                batch["dependency_chains"] = []
+                continue
+
+            direct_hits = sorted(
+                {
+                    (source["stripe_id"], source["shard_id"])
+                    for source in planned_sources.get(batch_id, [])
+                    if (source["stripe_id"], source["shard_id"]) in lost_keys
+                }
+            )
+            batch["blocked_reason"] = (
+                "LOST_SOURCE_SHARD" if direct_hits else "BLOCKED_UPSTREAM_BATCH"
+            )
+            batch["missing_shards"] = [
+                {"stripe_id": stripe_id, "shard_id": shard_id}
+                for stripe_id, shard_id in direct_hits
+            ]
+
+            roots = self._trace_block_roots(
+                batch_id, planned_sources, produced_by, lost_keys, unavailable
+            )
+            chains: list[dict[str, Any]] = []
+            for stripe_id, shard_id, path in sorted(roots, key=lambda item: item[2]):
+                loss = plan["lost_shards"].get(f"{stripe_id}:{shard_id}", {})
+                chain: list[dict[str, Any]] = [
+                    {
+                        "kind": "lost_shard",
+                        "stripe_id": stripe_id,
+                        "shard_id": shard_id,
+                        "node_id": loss.get("node_id"),
+                        "operation_id": loss.get("operation_id"),
+                        "written_by_batch": loss.get("written_by_batch"),
+                    }
+                ]
+                for hop_batch_id in path:
+                    chain.append({"kind": "batch", "batch_id": hop_batch_id})
+                chains.append({"blocked_batch_id": batch_id, "chain": chain})
+            unique_chains: list[dict[str, Any]] = []
+            seen_chains: set[str] = set()
+            for chain in chains:
+                marker = str(chain["chain"])
+                if marker not in seen_chains:
+                    seen_chains.add(marker)
+                    unique_chains.append(chain)
+            batch["dependency_chains"] = unique_chains
+            all_chains.extend(copy.deepcopy(unique_chains))
+
+        plan["loss_dependency_chains"] = all_chains
+
+    def _trace_block_roots(
+        self,
+        batch_id: str,
+        planned_sources: dict[str, list[dict[str, Any]]],
+        produced_by: dict[tuple[str, str], str],
+        lost_keys: set[tuple[str, str]],
+        unavailable: set[tuple[str, str]],
+    ) -> set[tuple[str, str, tuple[str, ...]]]:
+        """Walk unavailable source shards back to the lost shards that root them.
+
+        Returned paths run downstream from the producer of each missing shard to
+        the blocked batch, so chains read lost-shard -> intermediate batches ->
+        blocked batch.
+        """
+        roots: set[tuple[str, str, tuple[str, ...]]] = set()
+
+        def walk(
+            stripe_id: str,
+            shard_id: str,
+            downstream: tuple[str, ...],
+            visited_batches: frozenset[str],
+        ) -> None:
+            key = (stripe_id, shard_id)
+            if key in lost_keys:
+                roots.add((stripe_id, shard_id, downstream))
+                return
+            producer = produced_by.get(key)
+            if producer and producer not in visited_batches:
+                walk_batch(
+                    producer,
+                    (producer,) + downstream,
+                    visited_batches | {producer},
+                )
+
+        def walk_batch(
+            current_batch: str,
+            downstream: tuple[str, ...],
+            visited_batches: frozenset[str],
+        ) -> None:
+            for source in planned_sources.get(current_batch, []):
+                key = (source["stripe_id"], source["shard_id"])
+                if key in unavailable:
+                    walk(
+                        source["stripe_id"],
+                        source["shard_id"],
+                        downstream,
+                        visited_batches,
+                    )
+
+        walk_batch(batch_id, (batch_id,), frozenset({batch_id}))
+        return roots
+
     def _require_plan(self, plan_id: str) -> dict[str, Any]:
         if plan_id not in self._plans:
             raise PlanNotFoundError(plan_id)
@@ -306,31 +656,35 @@ class PlanService:
                 return batch
         raise BatchNotFoundError(batch_id)
 
-    def _check_report_order(self, plan: dict[str, Any], batch: dict[str, Any]) -> None:
+    def _check_batch_order(self, plan: dict[str, Any], batch: dict[str, Any]) -> None:
+        """Order guard shared by reporting and lease acquisition.
+
+        Earlier succeeded batches are settled history. Blocked earlier batches may
+        be skipped in plan order. Running earlier batches must settle first, and
+        any other unfinished earlier batch still gates this one.
+        """
         sequence = batch.get("sequence", 0)
         for earlier in plan.get("batches", []):
             if earlier.get("sequence", 0) >= sequence:
                 break
-            if earlier.get("status") != "succeeded":
+            earlier_status = earlier.get("status", "pending")
+            if earlier_status == "succeeded":
+                continue
+            if earlier.get("blocked"):
+                continue
+            if earlier_status == "running" or earlier["batch_id"] in plan.get(
+                "active_leases", {}
+            ):
                 raise InvalidReportStateError(
-                    f"batch {earlier['batch_id']} must succeed before reporting {batch['batch_id']}",
-                    code="PREREQUISITE_BATCH_NOT_COMPLETED",
-                    details={"required_batch_id": earlier["batch_id"]},
+                    f"batch {earlier['batch_id']} is still running; report it before starting another batch",
+                    code="BATCH_ALREADY_RUNNING",
+                    details={"active_batch_id": earlier["batch_id"]},
                 )
-
-    def _check_retry_order(self, plan: dict[str, Any], batch: dict[str, Any]) -> None:
-        # Retrying the first failed/pending batch is fine. A later batch can only
-        # be started once all earlier batches are terminal success.
-        self._check_report_order(plan, batch)
-        for other_id, lease in plan.get("active_leases", {}).items():
-            if other_id != batch["batch_id"]:
-                other = self._find_batch(plan, other_id)
-                if other.get("sequence", 0) < batch.get("sequence", 0):
-                    raise InvalidReportStateError(
-                        f"batch {other_id} is still running; report it before starting another batch",
-                        code="BATCH_ALREADY_RUNNING",
-                        details={"active_batch_id": other_id},
-                    )
+            raise InvalidReportStateError(
+                f"batch {earlier['batch_id']} must succeed before reporting {batch['batch_id']}",
+                code="PREREQUISITE_BATCH_NOT_COMPLETED",
+                details={"required_batch_id": earlier["batch_id"]},
+            )
 
     def _commit_success(
         self, plan: dict[str, Any], batch: dict[str, Any], body: dict[str, Any]
@@ -380,7 +734,22 @@ class PlanService:
 
             stripe_id = op["stripe_id"]
             shard_id = op["shard_id"]
+            loss_key = f"{stripe_id}:{shard_id}"
+            ledger["shard_writes"].setdefault(loss_key, {})
+            ledger["shard_writes"][loss_key].update(
+                {
+                    "stripe_id": stripe_id,
+                    "shard_id": shard_id,
+                    "node_id": target,
+                    "written_by_batch": batch["batch_id"],
+                    "operation_id": op_id,
+                }
+            )
             pool = shard_pool.setdefault(stripe_id, [])
+            # A shard registered as lost never re-enters the usable source pool,
+            # even if its success report is replayed or retried later.
+            if loss_key in plan.get("lost_shards", {}):
+                continue
             if not any(ref["shard_id"] == shard_id for ref in pool):
                 ref = {
                     "shard_id": shard_id,
@@ -388,10 +757,6 @@ class PlanService:
                     "written_by_batch": batch["batch_id"],
                 }
                 pool.append(ref)
-                ledger["shard_writes"][f"{stripe_id}:{shard_id}"] = {
-                    **ref,
-                    "operation_id": op_id,
-                }
                 committed_shards.append(ref)
 
         # Optional client-provided extra writes are accepted but must identify stripe/node.
@@ -402,6 +767,8 @@ class PlanService:
             if not stripe_id or not node_id or not shard_id:
                 continue
             pool = shard_pool.setdefault(stripe_id, [])
+            if f"{stripe_id}:{shard_id}" in plan.get("lost_shards", {}):
+                continue
             if not any(ref["shard_id"] == shard_id for ref in pool):
                 ref = {
                     "shard_id": shard_id,
@@ -514,6 +881,8 @@ class PlanService:
         statuses = [batch.get("status", "pending") for batch in plan.get("batches", [])]
         if statuses and all(status == "succeeded" for status in statuses):
             plan["status"] = "completed"
+        elif any(batch.get("blocked") for batch in plan.get("batches", [])):
+            plan["status"] = "blocked"
         elif any(status == "failed" for status in statuses):
             plan["status"] = "failed"
         elif any(status == "running" for status in statuses):

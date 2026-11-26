@@ -17,6 +17,8 @@
 - 带宽限制按“一个批次调度窗口内可传输的量”理解。若带宽单位是 MB/s，可把 `default_shard_size`/`shard_size` 设为一个窗口内对应的数据量，或直接把带宽上限换算为窗口配额。
 - 成功回报按 `operation_id` 幂等扣费，重复成功不会重复扣容量或重复添加分片。
 - 失败回报释放当前执行租约；重复失败不会多次释放。重试只维护一个当前租约，重复点击重试不会叠加资源占用。
+- 已成功写入的分片可登记为盘上丢失：分片移出可用源池，成功回报与容量账保留，重报成功也不会让该片重新可用。
+- 丢失分片按原计划取源关系阻塞下游批次，计划详情给出从缺片到受阻批次的依赖链；受阻批次不能新领租约或无租约报成功，登记前已持租约的批次仍可结算。
 - 无可行计划时返回 `blocking_stripe`、`reason` 和结构化 `blocker.details`。
 
 ## Docker Compose 启动
@@ -48,8 +50,11 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 | GET | `/api/v1/plans/{plan_id}` | 获取完整计划、节点状态、分片池和资源账本 |
 | POST | `/api/v1/plans/{plan_id}/batches/{batch_id}/report` | 回报批次成功/失败 |
 | POST | `/api/v1/plans/{plan_id}/batches/{batch_id}/retry` | 重试失败批次或获取当前运行租约 |
+| POST | `/api/v1/plans/{plan_id}/lost-shards` | 登记已成功写入但在盘上丢失的分片 |
+| GET | `/api/v1/plans/{plan_id}/lost-shards` | 查看丢失登记、受阻批次和依赖链 |
 | POST | `/api/reports` | 在 body 中传 `plan_id`、`batch_id` 的扁平回报接口 |
 | POST | `/api/retry` | 在 body 中传 `plan_id`、`batch_id` 的扁平重试接口 |
+| POST | `/api/lost-shards` | 在 body 中传 `plan_id`、`operation_id` 的扁平丢失登记接口 |
 
 同时提供 `/plan`、`/api/plan`、`/repair-plans`、`/api/repair/report` 等常见路径别名。
 
@@ -226,6 +231,48 @@ curl -sS -X POST \
 "deduct_completed_capacity": true
 ```
 
+## 分片丢失登记与受阻批次
+
+已经回报成功的修复分片也可能在盘上丢失。值班员可以凭**计划编号**和**写入操作编号**（`operation_id`）登记丢失：
+
+```bash
+curl -sS -X POST http://localhost:8000/api/v1/plans/demo-1/lost-shards \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: loss-demo-1-op-1' \
+  -d '{"operation_id":"op-stripe-a-a-3","reason":"disk failure"}'
+```
+
+登记语义：
+
+- 只有**已成功提交写入**的操作可以登记丢失；未提交的 `operation_id` 返回 `404 OPERATION_NOT_FOUND`。
+- 丢失分片立即从可用源池（`shard_pool`）中移除，但**原始成功回报和容量账原样保留**：`capacity_charges`、节点已扣容量、`shard_writes` 记录都不变，只在写入记录上标注 `lost: true`。
+- 登记是幂等的：重复登记同一操作返回 `duplicate: true`；之后即使重放该批次的成功回报，丢失分片也**不会重新进入源池**。
+- 同一条带上其他已确认写入的分片仍然可以取源，不受影响。
+
+### 受阻批次与依赖链
+
+服务按**原计划记录的取源关系**（每个操作的 `sources`）重算哪些未完成批次因此受阻：
+
+- 直接受阻：批次的计划源中包含丢失分片，`blocked_reason = LOST_SOURCE_SHARD`。
+- 传递受阻：批次读取的分片由另一个受阻批次写入，缺口沿取源关系向下游传播，`blocked_reason = BLOCKED_UPSTREAM_BATCH`。
+- 已成功的批次保持成功状态不变，但其写入若逻辑上依赖丢失分片，仍会把缺口传递给下游。
+
+计划详情中，每个受阻批次带有 `dependency_chains`，顶层 `loss_dependency_chains` 汇总从缺片到受阻批次的完整链路，链路节点顺序为：丢失分片 → 中间批次 → 受阻批次。
+
+受阻批次的执行规则：
+
+- **不能新领执行租约**（`retry` 返回 `409 BATCH_BLOCKED_BY_LOST_SHARD`）。
+- **不能未经启动直接报成功**（无活动租约的成功回报返回同样的 `409`）。
+- 登记丢失前**已经持有租约**的批次仍可正常结算（成功或失败），其租约不会被登记操作撤销。
+- 批次成功写入后会**重新判断下游是否受阻**；失败后的重试按**当前**受阻结果判断，受阻后无法再领新租约。
+- 未受影响的批次可以按原顺序**跳过受阻项**继续，但运行中的批次必须先结算（返回 `BATCH_ALREADY_RUNNING`）。
+
+查询丢失登记与依赖链：
+
+```bash
+curl -sS http://localhost:8000/api/v1/plans/demo-1/lost-shards
+```
+
 ## 兼容的别名字段
 
 服务支持常见命名差异，例如：
@@ -245,7 +292,7 @@ python -m pip install -r requirements.txt pytest httpx
 python -m pytest
 ```
 
-测试覆盖基础规划、`k` 源选择、容量阻塞、带宽拆批、已完成批次复用、计划内前批写入复用、成功回报幂等、失败后重试不重复占用资源等场景。
+测试覆盖基础规划、`k` 源选择、容量阻塞、带宽拆批、已完成批次复用、计划内前批写入复用、成功回报幂等、失败后重试不重复占用资源，以及分片丢失登记、受阻依赖链、租约门控和跳过受阻项等场景。
 
 ## 设计说明
 

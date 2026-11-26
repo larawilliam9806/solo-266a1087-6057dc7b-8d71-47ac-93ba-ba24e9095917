@@ -20,6 +20,10 @@ class BatchNotFoundError(KeyError):
     pass
 
 
+class OperationNotFoundError(KeyError):
+    pass
+
+
 class InvalidReportStateError(RuntimeError):
     def __init__(self, message: str, *, code: str = "INVALID_STATE", details: dict[str, Any] | None = None):
         super().__init__(message)
