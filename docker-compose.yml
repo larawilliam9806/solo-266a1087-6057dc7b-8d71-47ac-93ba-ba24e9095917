@@ -1,0 +1,22 @@
+services:
+  repair-scheduler:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ec-repair-scheduler:latest
+    container_name: ec-repair-scheduler
+    ports:
+      - "8000:8000"
+    environment:
+      LOG_LEVEL: info
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s

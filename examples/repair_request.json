@@ -1,0 +1,35 @@
+{
+  "plan_id": "example-plan",
+  "default_shard_size": 1,
+  "stripes": [
+    {
+      "stripe_id": "stripe-a",
+      "k": 2,
+      "existing_shards": [
+        {"shard_id": "a-0", "node_id": "n1"},
+        {"shard_id": "a-1", "node_id": "n2"},
+        {"shard_id": "a-2", "node_id": "n3"}
+      ],
+      "pending_shards": [
+        {"shard_id": "a-3"},
+        {"shard_id": "a-4"}
+      ]
+    }
+  ],
+  "nodes": [
+    {"node_id": "n1", "available_capacity": 20, "inbound_bandwidth": 100, "outbound_bandwidth": 100},
+    {"node_id": "n2", "available_capacity": 20, "inbound_bandwidth": 100, "outbound_bandwidth": 100},
+    {"node_id": "n3", "available_capacity": 20, "inbound_bandwidth": 100, "outbound_bandwidth": 100},
+    {"node_id": "n4", "available_capacity": 20, "inbound_bandwidth": 4, "outbound_bandwidth": 100},
+    {"node_id": "n5", "available_capacity": 20, "inbound_bandwidth": 100, "outbound_bandwidth": 100}
+  ],
+  "links": [
+    {"source": "n1", "target": "n4", "bandwidth": 2},
+    {"source": "n2", "target": "n4", "bandwidth": 2},
+    {"source": "n3", "target": "n4", "bandwidth": 2},
+    {"nodes": ["n1", "n5"], "bandwidth": 10},
+    {"nodes": ["n2", "n5"], "bandwidth": 10},
+    {"nodes": ["n3", "n5"], "bandwidth": 10}
+  ],
+  "completed_batches": []
+}
